@@ -55,6 +55,10 @@ var defaultSettings = map[string]json.RawMessage{
 	"shifts":               json.RawMessage(`[{"key":"general","label":"General","start":"09:00","end":"18:00","grace_minutes":15,"break_minutes":60,"min_full_day_hours":8,"min_half_day_hours":4}]`),
 	"timesheet_policy":     json.RawMessage(`{"min_hours_per_day":0,"max_hours_per_day":24,"allow_future":false,"allow_overlap":false,"require_description":true,"approval_required":true}`),
 	"opportunity_defaults": json.RawMessage(`{"prefix":"O","company_code":"SA","default_stage":"","currency":"INR","allow_support_salespeople":true}`),
+	"discount_tiers": json.RawMessage(`[
+		{"above_pct": 5,  "approver_role": "lead",    "label": "Team lead"},
+		{"above_pct": 10, "approver_role": "manager", "label": "Manager"}
+	]`),
 }
 
 // GetSettings returns the merged configuration for the caller's org.
