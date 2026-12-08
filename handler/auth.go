@@ -24,6 +24,15 @@ type Handler struct {
 	Lockout          LockoutPolicy
 	MFAEncryptionKey string
 	WebhookClient    *http.Client
+	Blob             *services.Blob
+	SMTP             services.MailConfig
+	PublicBaseURL    string
+	OTPWebhookURL    string
+	GoogleClientID   string
+	GoogleSecret     string
+	MicrosoftClientID string
+	MicrosoftSecret   string
+	MicrosoftTenant   string
 	Now              func() time.Time
 }
 

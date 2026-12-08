@@ -36,6 +36,8 @@ type UserDTO struct {
 	HomeLat            *float64         `json:"home_lat,omitempty"`
 	HomeLng            *float64         `json:"home_lng,omitempty"`
 	EmployeeCode       *string          `json:"employee_code,omitempty"`
+	DateOfBirth        *string          `json:"date_of_birth,omitempty"`
+	DateOfJoining      *string          `json:"date_of_joining,omitempty"`
 	ShiftKey           *string          `json:"shift_key,omitempty"`
 	ProductMappings    []ProductMapping `json:"product_mappings,omitempty"`
 	CustomFields       json.RawMessage  `json:"custom_fields,omitempty"`
@@ -68,6 +70,31 @@ func deref(s *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*s)
+}
+
+// derefDate renders a date pointer as a SQL arg string ("" when unset).
+func derefDate(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return strings.TrimSpace(*s)
+}
+
+// validDate accepts nil (untouched), "" (clear) or YYYY-MM-DD; anything else
+// is rejected before it can reach the database.
+func validDate(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*s)
+	if v == "" {
+		empty := ""
+		return &empty
+	}
+	if _, err := time.Parse("2006-01-02", v); err != nil {
+		return nil
+	}
+	return &v
 }
 
 // boolJSON renders a bool as a JSON literal for audit payloads.
@@ -111,7 +138,8 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		SELECT u.id, u.org_id, o.name, u.name, u.first_name, u.last_name, u.username::text,
 		       u.email::text, u.phone, u.mobile, u.role, u.role_id, ro.name,
 		       u.manager_id, u.vehicle::text, u.home_lat, u.home_lng, u.is_active,
-		       u.employee_code, u.shift_key, u.custom_fields, u.last_login_at, u.locked_until, u.must_change_password,
+		       u.employee_code, u.date_of_birth::text, u.date_of_joining::text,
+		       u.shift_key, u.custom_fields, u.last_login_at, u.locked_until, u.must_change_password,
 		       COALESCE((
 		           SELECT json_agg(json_build_object('node_id', n.id, 'name', n.name, 'level', n.level)
 		                            ORDER BY n.level, n.name)
@@ -135,7 +163,8 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&u.ID, &u.OrgID, &orgName, &u.Name, &u.FirstName, &u.LastName,
 			&u.Username, &u.Email, &u.Phone, &u.Mobile, &u.Role, &u.RoleID, &u.RoleName,
 			&u.ManagerID, &u.Vehicle, &u.HomeLat, &u.HomeLng, &u.IsActive,
-			&u.EmployeeCode, &u.ShiftKey, &u.CustomFields, &lastLogin, &lockedUntil, &mustChange, &mappings); err != nil {
+			&u.EmployeeCode, &u.DateOfBirth, &u.DateOfJoining,
+			&u.ShiftKey, &u.CustomFields, &lastLogin, &lockedUntil, &mustChange, &mappings); err != nil {
 			services.Error(w, r, err)
 			return
 		}
@@ -149,6 +178,7 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 			"manager_id": u.ManagerID, "vehicle_type": u.Vehicle,
 			"home_lat": u.HomeLat, "home_lng": u.HomeLng, "is_active": u.IsActive,
 			"employee_code": u.EmployeeCode, "shift_key": u.ShiftKey, "product_mappings": u.ProductMappings,
+			"date_of_birth": u.DateOfBirth, "date_of_joining": u.DateOfJoining,
 			"custom_fields": u.CustomFields, "last_login_at": lastLogin, "locked_until": lockedUntil,
 			"must_change_password": mustChange,
 		})
@@ -170,6 +200,9 @@ type upsertUserRequest struct {
 	ManagerID    *uuid.UUID    `json:"manager_id"`
 	EmployeeCode *string       `json:"employee_code"`
 	ShiftKey     *string       `json:"shift_key"`
+	// Celebration dates (YYYY-MM-DD); empty string clears, nil leaves untouched.
+	DateOfBirth  *string       `json:"date_of_birth"`
+	DateOfJoining *string      `json:"date_of_joining"`
 	// ProductNodes maps the user to Product Master segments/verticals.
 	// nil = leave mappings untouched; an (empty) array = replace them.
 	ProductNodes       *[]uuid.UUID `json:"product_nodes"`
@@ -178,6 +211,9 @@ type upsertUserRequest struct {
 	HomeLng            *float64     `json:"home_lng"`
 	Password           string       `json:"password"`
 	MustChangePassword *bool        `json:"must_change_password"`
+	// Onboarding flags a new hire as provisional: they join as an employee,
+	// complete self-onboarding, and HR validation activates TargetRole.
+	Onboarding         *bool        `json:"onboarding"`
 	IsActive           *bool        `json:"is_active"`
 	// CustomFields holds client-defined extension values (nil = untouched).
 	CustomFields *map[string]any `json:"custom_fields"`
@@ -281,6 +317,17 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		mustChange = *req.MustChangePassword
 	}
 
+	// Provisional onboarding hire: joins as an employee; HR validation later
+	// promotes them to the selected role.
+	targetRole := ""
+	joinRole := role
+	onboardingStatus := "none"
+	if req.Onboarding != nil && *req.Onboarding && role != services.RoleEmployee && role != services.RoleSuperAdmin {
+		targetRole = string(role)
+		joinRole = services.RoleEmployee
+		onboardingStatus = "pending"
+	}
+
 	var id uuid.UUID
 	err = h.DB.OrgTx(r.Context(), orgID, p.UserID, func(q services.Querier) error {
 		// A blank employee code uses the configured series; without one, the
@@ -296,10 +343,13 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return q.QueryRow(r.Context(), `
 			INSERT INTO users (workspace_id, org_id, name, first_name, last_name, username, email, phone, mobile,
-			                   role, role_id, manager_id, employee_code, shift_key, vehicle, home_lat, home_lng, password_hash, custom_fields, must_change_password)
-			VALUES (client_workspace_id($1),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18,'{}'::jsonb),$19) RETURNING id`,
+			                   role, role_id, manager_id, employee_code, shift_key, vehicle, home_lat, home_lng, password_hash, custom_fields, must_change_password,
+			                   date_of_birth, date_of_joining, onboarding_status, onboarding_role)
+			VALUES (client_workspace_id($1),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18,'{}'::jsonb),$19,
+			        NULLIF($20,'')::date, NULLIF($21,'')::date, $22, NULLIF($23,'')) RETURNING id`,
 			orgID, name, req.FirstName, req.LastName, req.Username, req.Email, req.Phone, req.Mobile,
-			role, roleID, req.ManagerID, req.EmployeeCode, req.ShiftKey, req.Vehicle, req.HomeLat, req.HomeLng, string(hash), req.CustomFields, mustChange).Scan(&id)
+			joinRole, roleID, req.ManagerID, req.EmployeeCode, req.ShiftKey, req.Vehicle, req.HomeLat, req.HomeLng, string(hash), req.CustomFields, mustChange,
+			derefDate(req.DateOfBirth), derefDate(req.DateOfJoining), onboardingStatus, targetRole).Scan(&id)
 	})
 	if err != nil {
 		if msg := conflictOn(err); msg != "" {
@@ -413,6 +463,8 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		  is_active  = COALESCE($15, is_active),
 		  custom_fields = COALESCE($17, custom_fields),
 		  shift_key = CASE WHEN $18::text IS NULL THEN shift_key ELSE NULLIF($18::text,'') END,
+		  date_of_birth = CASE WHEN $20::text IS NULL THEN date_of_birth ELSE NULLIF($20::text,'')::date END,
+		  date_of_joining = CASE WHEN $21::text IS NULL THEN date_of_joining ELSE NULLIF($21::text,'')::date END,
 		  org_id = $19,
 		  updated_at = now()
 		WHERE id = $1 AND org_in_subtree(org_id, $2)
@@ -420,7 +472,8 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		  AND ($11::uuid IS NULL OR EXISTS(SELECT 1 FROM users manager
 		      WHERE manager.id = $11::uuid AND manager.workspace_id = client_workspace_id($2)))`,
 		id, p.OrgID, name, req.FirstName, req.LastName, req.Username, req.Phone, req.Mobile,
-		role, roleID, req.ManagerID, req.Vehicle, req.HomeLat, req.HomeLng, req.IsActive, deref(req.EmployeeCode), req.CustomFields, req.ShiftKey, targetOrg)
+		role, roleID, req.ManagerID, req.Vehicle, req.HomeLat, req.HomeLng, req.IsActive, deref(req.EmployeeCode), req.CustomFields, req.ShiftKey, targetOrg,
+		validDate(req.DateOfBirth), validDate(req.DateOfJoining))
 	if err != nil {
 		if msg := conflictOn(err); msg != "" {
 			services.Error(w, r, services.Conflict(msg))

@@ -74,6 +74,15 @@ type Config struct {
 	SMTPPass         string
 	SMTPFrom         string
 	GoogleMapsAPIKey string
+	PublicBaseURL    string // public web origin used in emailed links (registration etc.)
+	// OTP delivery: OTP_WEBHOOK_URL receives a JSON POST {to, message, kind}
+	// for WhatsApp/SMS providers; empty disables the channel (email still works).
+	OTPWebhookURL    string
+	GoogleClientID   string
+	GoogleSecret     string
+	MicrosoftClientID string
+	MicrosoftSecret   string
+	MicrosoftTenant   string
 }
 
 func getenv(key, def string) string {
@@ -151,6 +160,11 @@ func Load(serviceName string) Config {
 		BlobSecretKey: getenv("BLOB_SECRET_KEY", "minioadmin"), SMTPHost: getenv("SMTP_HOST", "localhost"),
 		SMTPPort: getint("SMTP_PORT", 1025), SMTPUser: getenv("SMTP_USER", ""), SMTPPass: getenv("SMTP_PASS", ""),
 		SMTPFrom: getenv("SMTP_FROM", "no-reply@saportal.local"), GoogleMapsAPIKey: getenv("GOOGLE_MAPS_API_KEY", ""),
+		PublicBaseURL: strings.TrimRight(getenv("PUBLIC_BASE_URL", "http://localhost:7100"), "/"),
+		OTPWebhookURL: getenv("OTP_WEBHOOK_URL", ""),
+		GoogleClientID: getenv("GOOGLE_CLIENT_ID", ""), GoogleSecret: getenv("GOOGLE_CLIENT_SECRET", ""),
+		MicrosoftClientID: getenv("MICROSOFT_CLIENT_ID", ""), MicrosoftSecret: getenv("MICROSOFT_CLIENT_SECRET", ""),
+		MicrosoftTenant: getenv("MICROSOFT_TENANT", "common"),
 	}
 }
 

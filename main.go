@@ -42,6 +42,26 @@ func main() {
 		},
 		Lockout:          handler.LockoutPolicy{MaxFailures: cfg.LockoutFailures, Duration: cfg.LockoutDuration},
 		MFAEncryptionKey: cfg.MFAEncryptionKey,
+		SMTP: services.MailConfig{
+			Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
+			Pass: cfg.SMTPPass, From: cfg.SMTPFrom,
+		},
+		PublicBaseURL: cfg.PublicBaseURL,
+		OTPWebhookURL: cfg.OTPWebhookURL,
+		GoogleClientID: cfg.GoogleClientID, GoogleSecret: cfg.GoogleSecret,
+		MicrosoftClientID: cfg.MicrosoftClientID, MicrosoftSecret: cfg.MicrosoftSecret,
+		MicrosoftTenant: cfg.MicrosoftTenant,
+	}
+	if cfg.BlobBucket != "" {
+		b, err := services.NewBlob(ctx, services.BlobConfig{
+			Endpoint: cfg.BlobEndpoint, Bucket: cfg.BlobBucket, Region: cfg.BlobRegion,
+			AccessKey: cfg.BlobAccessKey, SecretKey: cfg.BlobSecretKey,
+		})
+		if err != nil {
+			slog.Error("blob client failed", "err", err)
+			os.Exit(1)
+		}
+		h.Blob = b
 	}
 
 	go h.RunWorkflowWorker(ctx)
