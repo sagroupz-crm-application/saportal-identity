@@ -12,20 +12,24 @@ import (
 )
 
 type RoleDTO struct {
-	ID          uuid.UUID     `json:"id"`
-	Name        string        `json:"name"`
-	Description *string       `json:"description,omitempty"`
-	BaseRole    services.Role `json:"base_role"`
-	Menus       []string      `json:"menus"`
-	Permissions []string      `json:"permissions"`
-	IsSystem    bool          `json:"is_system"`
-	UserCount   int           `json:"user_count"`
+	ID          uuid.UUID         `json:"id"`
+	Name        string            `json:"name"`
+	Description *string           `json:"description,omitempty"`
+	BaseRole    services.Role     `json:"base_role"`
+	Menus       []string          `json:"menus"`
+	Permissions []string          `json:"permissions"`
+	// DataScopes maps a feature key (attendance, visits, …) to the row-level
+	// visibility its holders get: "self" | "team" | "all". Empty means the
+	// base-role default.
+	DataScopes  map[string]string `json:"data_scopes"`
+	IsSystem    bool              `json:"is_system"`
+	UserCount   int               `json:"user_count"`
 }
 
 func (h *Handler) ListRoles(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	rows, err := h.DB.Query(r.Context(), `
-		SELECT r.id,r.name,r.description,r.base_role,r.menus,r.is_system,
+		SELECT r.id,r.name,r.description,r.base_role,r.menus,r.is_system,r.data_scopes,
 		       (SELECT count(*) FROM users u WHERE u.role_id=r.id),
 		       COALESCE((SELECT jsonb_agg(rp.permission_key ORDER BY rp.permission_key)
 		                 FROM role_permissions rp
@@ -40,15 +44,17 @@ func (h *Handler) ListRoles(w http.ResponseWriter, r *http.Request) {
 	out := []RoleDTO{}
 	for rows.Next() {
 		var ro RoleDTO
-		var menus, permissions json.RawMessage
-		if err := rows.Scan(&ro.ID, &ro.Name, &ro.Description, &ro.BaseRole, &menus, &ro.IsSystem, &ro.UserCount, &permissions); err != nil {
+		var menus, permissions, scopes json.RawMessage
+		if err := rows.Scan(&ro.ID, &ro.Name, &ro.Description, &ro.BaseRole, &menus, &ro.IsSystem, &scopes, &ro.UserCount, &permissions); err != nil {
 			services.Error(w, r, err)
 			return
 		}
 		ro.Menus = []string{}
 		ro.Permissions = []string{}
+		ro.DataScopes = map[string]string{}
 		_ = json.Unmarshal(menus, &ro.Menus)
 		_ = json.Unmarshal(permissions, &ro.Permissions)
+		_ = json.Unmarshal(scopes, &ro.DataScopes)
 		out = append(out, ro)
 	}
 	if err := rows.Err(); err != nil {
@@ -59,11 +65,30 @@ func (h *Handler) ListRoles(w http.ResponseWriter, r *http.Request) {
 }
 
 type roleRequest struct {
-	Name        string        `json:"name"`
-	Description *string       `json:"description"`
-	BaseRole    services.Role `json:"base_role"`
-	Menus       []string      `json:"menus"`
-	Permissions []string      `json:"permissions"`
+	Name        string            `json:"name"`
+	Description *string           `json:"description"`
+	BaseRole    services.Role     `json:"base_role"`
+	Menus       []string          `json:"menus"`
+	Permissions []string          `json:"permissions"`
+	// DataScopes nil = leave untouched (update) or default (create).
+	DataScopes  map[string]string `json:"data_scopes"`
+}
+
+var scopeFeatureKeys = map[string]bool{
+	"attendance": true, "visits": true, "timesheets": true,
+	"leaves": true, "expense_claims": true, "goals": true,
+}
+
+func validateDataScopes(scopes map[string]string) error {
+	for feature, scope := range scopes {
+		if !scopeFeatureKeys[feature] {
+			return services.BadRequest("unknown data scope feature: " + feature)
+		}
+		if scope != "self" && scope != "team" && scope != "all" && scope != "" {
+			return services.BadRequest("invalid scope " + scope + " for " + feature + " (use self, team or all)")
+		}
+	}
+	return nil
 }
 
 func validatePermissionKeys(ctx context.Context, tx services.Querier, orgID uuid.UUID, keys []string) error {
@@ -116,12 +141,17 @@ func (h *Handler) CreateRole(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.BadRequest("name and a valid base_role are required"))
 		return
 	}
+	if err := validateDataScopes(req.DataScopes); err != nil {
+		services.Error(w, r, err)
+		return
+	}
 	menus, _ := json.Marshal(req.Menus)
+	scopes, _ := json.Marshal(req.DataScopes)
 	newJSON, _ := json.Marshal(req)
 	var id uuid.UUID
 	err := h.DB.OrgTx(r.Context(), p.OrgID, p.UserID, func(tx services.Querier) error {
-		if err := tx.QueryRow(r.Context(), `INSERT INTO roles(workspace_id,name,description,base_role,menus)
-			VALUES(client_workspace_id($1),$2,$3,$4,$5) RETURNING id`, p.OrgID, req.Name, req.Description, req.BaseRole, string(menus)).Scan(&id); err != nil {
+		if err := tx.QueryRow(r.Context(), `INSERT INTO roles(workspace_id,name,description,base_role,menus,data_scopes)
+			VALUES(client_workspace_id($1),$2,$3,$4,$5,COALESCE(NULLIF($6,'{}'::jsonb::text),'{}'::jsonb)) RETURNING id`, p.OrgID, req.Name, req.Description, req.BaseRole, string(menus), string(scopes)).Scan(&id); err != nil {
 			return err
 		}
 		// nil preserves the database base-role template; an explicit array is the
@@ -155,10 +185,19 @@ func (h *Handler) UpdateRole(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.BadRequest("invalid base_role"))
 		return
 	}
+	if err := validateDataScopes(req.DataScopes); err != nil {
+		services.Error(w, r, err)
+		return
+	}
 	var menus any
 	if req.Menus != nil {
 		b, _ := json.Marshal(req.Menus)
 		menus = string(b)
+	}
+	var scopes any
+	if req.DataScopes != nil {
+		b, _ := json.Marshal(req.DataScopes)
+		scopes = string(b)
 	}
 	roleID, parseErr := uuid.Parse(id)
 	if parseErr != nil {
@@ -178,8 +217,8 @@ func (h *Handler) UpdateRole(w http.ResponseWriter, r *http.Request) {
 		oldJSON, _ = json.Marshal(old)
 		tag, err := tx.Exec(r.Context(), `UPDATE roles SET name=COALESCE(NULLIF($2,''),name),
 			description=COALESCE($3,description),base_role=COALESCE(NULLIF($4::text,'')::user_role,base_role),
-			menus=COALESCE($5,menus),updated_at=now()
-			WHERE id=$1 AND workspace_id=client_workspace_id($6)`, id, req.Name, req.Description, req.BaseRole, menus, p.OrgID)
+			menus=COALESCE($5,menus),data_scopes=COALESCE($6,data_scopes),updated_at=now()
+			WHERE id=$1 AND workspace_id=client_workspace_id($7)`, id, req.Name, req.Description, req.BaseRole, menus, scopes, p.OrgID)
 		if err != nil {
 			return err
 		}
