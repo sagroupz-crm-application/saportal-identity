@@ -145,13 +145,19 @@ func (h *Handler) CreateRole(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, err)
 		return
 	}
+	if req.Menus == nil {
+		req.Menus = []string{}
+	}
+	if req.DataScopes == nil {
+		req.DataScopes = map[string]string{}
+	}
 	menus, _ := json.Marshal(req.Menus)
 	scopes, _ := json.Marshal(req.DataScopes)
 	newJSON, _ := json.Marshal(req)
 	var id uuid.UUID
 	err := h.DB.OrgTx(r.Context(), p.OrgID, p.UserID, func(tx services.Querier) error {
 		if err := tx.QueryRow(r.Context(), `INSERT INTO roles(workspace_id,name,description,base_role,menus,data_scopes)
-			VALUES(client_workspace_id($1),$2,$3,$4,$5,COALESCE(NULLIF($6,'{}'::jsonb::text),'{}'::jsonb)) RETURNING id`, p.OrgID, req.Name, req.Description, req.BaseRole, string(menus), string(scopes)).Scan(&id); err != nil {
+			VALUES(client_workspace_id($1),$2,$3,$4,$5::jsonb,COALESCE(NULLIF($6,'{}')::jsonb,'{}'::jsonb)) RETURNING id`, p.OrgID, req.Name, req.Description, req.BaseRole, string(menus), string(scopes)).Scan(&id); err != nil {
 			return err
 		}
 		// nil preserves the database base-role template; an explicit array is the
@@ -207,17 +213,22 @@ func (h *Handler) UpdateRole(w http.ResponseWriter, r *http.Request) {
 	var oldJSON, newJSON []byte
 	err := h.DB.OrgTx(r.Context(), p.OrgID, p.UserID, func(tx services.Querier) error {
 		var old RoleDTO
-		var oldMenus json.RawMessage
-		if err := tx.QueryRow(r.Context(), `SELECT id,name,description,base_role,menus,is_system
+		var oldMenus, oldScopes, oldPerms json.RawMessage
+		if err := tx.QueryRow(r.Context(), `SELECT id,name,description,base_role,menus,is_system,data_scopes,
+			COALESCE((SELECT jsonb_agg(rp.permission_key ORDER BY rp.permission_key)
+			          FROM role_permissions rp WHERE rp.role_id=roles.id AND rp.workspace_id=roles.workspace_id),'[]'::jsonb)
 			FROM roles WHERE id=$1 AND workspace_id=client_workspace_id($2) FOR UPDATE`, id, p.OrgID).
-			Scan(&old.ID, &old.Name, &old.Description, &old.BaseRole, &oldMenus, &old.IsSystem); err != nil {
+			Scan(&old.ID, &old.Name, &old.Description, &old.BaseRole, &oldMenus, &old.IsSystem, &oldScopes, &oldPerms); err != nil {
 			return services.NotFound("role not found")
 		}
+		old.Menus, old.Permissions, old.DataScopes = []string{}, []string{}, map[string]string{}
 		_ = json.Unmarshal(oldMenus, &old.Menus)
+		_ = json.Unmarshal(oldScopes, &old.DataScopes)
+		_ = json.Unmarshal(oldPerms, &old.Permissions)
 		oldJSON, _ = json.Marshal(old)
 		tag, err := tx.Exec(r.Context(), `UPDATE roles SET name=COALESCE(NULLIF($2,''),name),
 			description=COALESCE($3,description),base_role=COALESCE(NULLIF($4::text,'')::user_role,base_role),
-			menus=COALESCE($5,menus),data_scopes=COALESCE($6,data_scopes),updated_at=now()
+			menus=COALESCE($5::jsonb,menus),data_scopes=COALESCE($6::jsonb,data_scopes),updated_at=now()
 			WHERE id=$1 AND workspace_id=client_workspace_id($7)`, id, req.Name, req.Description, req.BaseRole, menus, scopes, p.OrgID)
 		if err != nil {
 			return err
@@ -253,28 +264,35 @@ func (h *Handler) DeleteRole(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.BadRequest("invalid role id"))
 		return
 	}
-	var system bool
-	var assigned int
-	var oldName string
-	err := h.DB.QueryRow(r.Context(), `SELECT is_system,(SELECT count(*) FROM users WHERE role_id=$1),name
-		FROM roles WHERE id=$1 AND workspace_id=client_workspace_id($2)`, id, p.OrgID).Scan(&system, &assigned, &oldName)
+	var old RoleDTO
+	var oldMenus, oldScopes, oldPerms json.RawMessage
+	err := h.DB.QueryRow(r.Context(), `SELECT r.id,r.name,r.description,r.base_role,r.menus,r.is_system,r.data_scopes,
+		(SELECT count(*) FROM users WHERE role_id=r.id),
+		COALESCE((SELECT jsonb_agg(rp.permission_key ORDER BY rp.permission_key)
+		          FROM role_permissions rp WHERE rp.role_id=r.id AND rp.workspace_id=r.workspace_id),'[]'::jsonb)
+		FROM roles r WHERE r.id=$1 AND r.workspace_id=client_workspace_id($2)`, id, p.OrgID).
+		Scan(&old.ID, &old.Name, &old.Description, &old.BaseRole, &oldMenus, &old.IsSystem, &oldScopes, &old.UserCount, &oldPerms)
 	if err != nil {
 		services.Error(w, r, services.NotFound("role not found"))
 		return
 	}
-	if system {
+	if old.IsSystem {
 		services.Error(w, r, services.BadRequest("system roles cannot be deleted"))
 		return
 	}
-	if assigned > 0 {
+	if old.UserCount > 0 {
 		services.Error(w, r, services.Conflict("role is still assigned to users — reassign them first"))
 		return
 	}
+	old.Menus, old.Permissions, old.DataScopes = []string{}, []string{}, map[string]string{}
+	_ = json.Unmarshal(oldMenus, &old.Menus)
+	_ = json.Unmarshal(oldScopes, &old.DataScopes)
+	_ = json.Unmarshal(oldPerms, &old.Permissions)
 	if _, err = h.DB.Exec(r.Context(), `DELETE FROM roles WHERE id=$1 AND workspace_id=client_workspace_id($2)`, id, p.OrgID); err != nil {
 		services.Error(w, r, err)
 		return
 	}
-	oldJSON, _ := json.Marshal(map[string]any{"id": roleID, "name": oldName})
+	oldJSON, _ := json.Marshal(old)
 	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "role", roleID, "delete", string(oldJSON), "")
 	services.JSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

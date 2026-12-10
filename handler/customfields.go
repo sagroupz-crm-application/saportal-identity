@@ -440,6 +440,7 @@ func (h *Handler) PatchFieldDefinition(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.NotFound("field definition not found"))
 		return
 	}
+	oldJSON := string(mustJSON(d))
 	var req fieldDefinitionPatch
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
@@ -502,7 +503,7 @@ func (h *Handler) PatchFieldDefinition(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.NotFound("field definition not found"))
 		return
 	}
-	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "field_definition", d.ID, "update", "", string(mustJSON(d)))
+	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "field_definition", d.ID, "update", oldJSON, string(mustJSON(d)))
 	services.JSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -510,7 +511,13 @@ func mustJSON(value any) []byte { raw, _ := json.Marshal(value); return raw }
 
 func (h *Handler) DeleteFieldDefinition(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
-	tag, err := h.DB.Exec(r.Context(), `DELETE FROM field_definitions WHERE id=$1 AND workspace_id=client_workspace_id($2)`, services.IDFromPath(r, "id"), p.OrgID)
+	id := services.IDFromPath(r, "id")
+	old, err := scanFieldDefinition(h.DB.QueryRow(r.Context(), fieldDefinitionSelect+` WHERE id=$1 AND workspace_id=client_workspace_id($2)`, id, p.OrgID))
+	if err != nil {
+		services.Error(w, r, services.NotFound("field definition not found"))
+		return
+	}
+	tag, err := h.DB.Exec(r.Context(), `DELETE FROM field_definitions WHERE id=$1 AND workspace_id=client_workspace_id($2)`, id, p.OrgID)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -519,8 +526,6 @@ func (h *Handler) DeleteFieldDefinition(w http.ResponseWriter, r *http.Request) 
 		services.Error(w, r, services.NotFound("field definition not found"))
 		return
 	}
-	if id, parseErr := uuid.Parse(services.IDFromPath(r, "id")); parseErr == nil {
-		h.DB.Audit(r.Context(), p.OrgID, p.UserID, "field_definition", id, "delete", "", "")
-	}
+	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "field_definition", old.ID, "delete", string(mustJSON(old)), "")
 	services.JSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

@@ -204,9 +204,30 @@ func (h *Handler) CreateStageMaster(w http.ResponseWriter, r *http.Request) {
 	services.JSON(w, http.StatusCreated, map[string]any{"id": id})
 }
 
+func (h *Handler) loadStageSnapshot(r *http.Request, id string, orgID uuid.UUID) (StageDTO, error) {
+	var old StageDTO
+	var requiredRaw, allowedRaw string
+	err := h.DB.QueryRow(r.Context(), `SELECT s.id,s.name,s.percentage,s.sort_order,s.outcome,s.colour,s.is_terminal,
+		s.required_fields::text,s.allowed_roles::text,s.is_active,(SELECT count(*) FROM projects p WHERE p.stage_id=s.id)
+		FROM stage_master s WHERE s.id=$1 AND s.workspace_id=client_workspace_id($2)`, id, orgID).
+		Scan(&old.ID, &old.Name, &old.Percentage, &old.SortOrder, &old.Outcome, &old.Colour, &old.IsTerminal, &requiredRaw, &allowedRaw, &old.IsActive, &old.UsedCount)
+	if err != nil {
+		return old, err
+	}
+	old.RequiredFields, old.AllowedRoles = []string{}, []string{}
+	_ = json.Unmarshal([]byte(requiredRaw), &old.RequiredFields)
+	_ = json.Unmarshal([]byte(allowedRaw), &old.AllowedRoles)
+	return old, nil
+}
+
 func (h *Handler) UpdateStageMaster(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	id := services.IDFromPath(r, "id")
+	old, oldErr := h.loadStageSnapshot(r, id, p.OrgID)
+	if oldErr != nil {
+		services.Error(w, r, services.NotFound("stage not found"))
+		return
+	}
 	var req stageRequest
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
@@ -235,24 +256,21 @@ func (h *Handler) UpdateStageMaster(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.NotFound("stage not found"))
 		return
 	}
-	if parsed, parseErr := uuid.Parse(id); parseErr == nil {
-		changes, _ := json.Marshal(req)
-		h.DB.Audit(r.Context(), p.OrgID, p.UserID, "stage_master", parsed, "update", "", string(changes))
-	}
+	oldJSON, _ := json.Marshal(old)
+	changes, _ := json.Marshal(req)
+	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "stage_master", old.ID, "update", string(oldJSON), string(changes))
 	services.JSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
 func (h *Handler) DeleteStageMaster(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	id := services.IDFromPath(r, "id")
-	var used int
-	err := h.DB.QueryRow(r.Context(), `SELECT (SELECT count(*) FROM projects WHERE stage_id=$1) FROM stage_master
-		WHERE id=$1 AND workspace_id=client_workspace_id($2)`, id, p.OrgID).Scan(&used)
+	old, err := h.loadStageSnapshot(r, id, p.OrgID)
 	if err != nil {
 		services.Error(w, r, services.NotFound("stage not found"))
 		return
 	}
-	if used > 0 {
+	if old.UsedCount > 0 {
 		services.Error(w, r, services.Conflict("stage is used by opportunities — deactivate it instead"))
 		return
 	}
@@ -260,8 +278,7 @@ func (h *Handler) DeleteStageMaster(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, err)
 		return
 	}
-	if parsed, parseErr := uuid.Parse(id); parseErr == nil {
-		h.DB.Audit(r.Context(), p.OrgID, p.UserID, "stage_master", parsed, "delete", "", "")
-	}
+	oldJSON, _ := json.Marshal(old)
+	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "stage_master", old.ID, "delete", string(oldJSON), "")
 	services.JSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

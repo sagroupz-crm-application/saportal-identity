@@ -74,6 +74,7 @@ func New(h *handler.Handler, jwtm *services.Manager) http.Handler {
 	mux.Handle("DELETE /api/v1/expense-rates/{id}", authed(RequirePermission(h.DB, "expense_rates.delete")(http.HandlerFunc(h.DeleteRate))))
 
 	mux.Handle("GET /api/v1/audit-logs", authed(RequirePermission(h.DB, "audit_logs.view")(http.HandlerFunc(h.ListAudit))))
+	mux.Handle("POST /api/v1/audit-logs/{id}/undo", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.UndoAudit))))
 
 	mux.Handle("GET /api/v1/settings", authed(RequirePermission(h.DB, "settings.view")(http.HandlerFunc(h.GetSettings))))
 	mux.Handle("PUT /api/v1/settings", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.PutSettings))))

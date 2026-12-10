@@ -310,17 +310,21 @@ func (h *Handler) PatchAutomationRule(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.BadRequest("is_active is required"))
 		return
 	}
-	tag, err := h.DB.Exec(r.Context(), `UPDATE automation_rule SET is_active=$3,updated_at=now() WHERE id=$1 AND org_id=$2`, id, p.OrgID, *input.IsActive)
+	var oldActive bool
+	err = h.DB.OrgTx(r.Context(), p.OrgID, p.UserID, func(q services.Querier) error {
+		if err := q.QueryRow(r.Context(), `SELECT is_active FROM automation_rule WHERE id=$1 AND org_id=$2 FOR UPDATE`, id, p.OrgID).Scan(&oldActive); err != nil {
+			return services.NotFound("automation rule not found")
+		}
+		_, err := q.Exec(r.Context(), `UPDATE automation_rule SET is_active=$3,updated_at=now() WHERE id=$1 AND org_id=$2`, id, p.OrgID, *input.IsActive)
+		return err
+	})
 	if err != nil {
 		services.Error(w, r, err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
-		services.Error(w, r, services.NotFound("automation rule not found"))
-		return
-	}
+	oldAudit, _ := json.Marshal(map[string]any{"is_active": oldActive})
 	audit, _ := json.Marshal(map[string]any{"is_active": *input.IsActive})
-	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "automation_rule", id, "status_change", "", string(audit))
+	h.DB.Audit(r.Context(), p.OrgID, p.UserID, "automation_rule", id, "status_change", string(oldAudit), string(audit))
 	services.JSON(w, http.StatusOK, map[string]any{"id": id, "is_active": *input.IsActive})
 }
 
