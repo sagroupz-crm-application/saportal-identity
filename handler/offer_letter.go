@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,13 +20,29 @@ import (
 )
 
 type offerDetails struct {
-	CTCAnnual    float64 `json:"ctc_annual"`
-	JoiningDate  string  `json:"joining_date"`
-	Location     string  `json:"location"`
-	Notes        string  `json:"notes"`
+	CTCAnnual            float64 `json:"ctc_annual"`
+	JoiningDate          string  `json:"joining_date"`
+	TargetOnboardingDate string  `json:"target_onboarding_date,omitempty"`
+	Location             string  `json:"location"`
+	Notes                string  `json:"notes"`
 }
 
-// GenerateOfferLetter renders and stores the offer letter for a selected referral.
+func parseFlexibleFloat(raw any) float64 {
+	switch v := raw.(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case string:
+		clean := strings.ReplaceAll(strings.TrimSpace(v), ",", "")
+		f, _ := strconv.ParseFloat(clean, 64)
+		return f
+	default:
+		return 0
+	}
+}
+
+// GenerateOfferLetter renders and stores the offer letter for a selected candidate.
 func (h *Handler) GenerateOfferLetter(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	if h.Blob == nil {
@@ -33,18 +50,34 @@ func (h *Handler) GenerateOfferLetter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := services.IDFromPath(r, "id")
-	var req offerDetails
-	if err := services.Decode(r, &req); err != nil {
+	var rawReq struct {
+		CTCAnnual            any    `json:"ctc_annual"`
+		JoiningDate          string `json:"joining_date"`
+		TargetOnboardingDate string `json:"target_onboarding_date"`
+		Location             string `json:"location"`
+		Notes                string `json:"notes"`
+	}
+	if err := services.Decode(r, &rawReq); err != nil {
 		services.Error(w, r, err)
 		return
+	}
+	req := offerDetails{
+		CTCAnnual:            parseFlexibleFloat(rawReq.CTCAnnual),
+		JoiningDate:          strings.TrimSpace(rawReq.JoiningDate),
+		TargetOnboardingDate: strings.TrimSpace(rawReq.TargetOnboardingDate),
+		Location:             strings.TrimSpace(rawReq.Location),
+		Notes:                strings.TrimSpace(rawReq.Notes),
 	}
 	if req.CTCAnnual <= 0 {
 		services.Error(w, r, services.BadRequest("annual CTC is required"))
 		return
 	}
-	if strings.TrimSpace(req.JoiningDate) == "" {
+	if req.JoiningDate == "" {
 		services.Error(w, r, services.BadRequest("joining date is required"))
 		return
+	}
+	if req.TargetOnboardingDate == "" {
+		req.TargetOnboardingDate = req.JoiningDate
 	}
 
 	var rf referral
@@ -104,9 +137,13 @@ func (h *Handler) GenerateOfferLetter(w http.ResponseWriter, r *http.Request) {
 	tag, err := h.DB.Exec(r.Context(), `
 		UPDATE job_referrals
 		SET offer_details = $2, offer_file_key = $3, offer_file_name = 'offer-letter.pdf',
-		    offer_generated_at = now(), offer_generated_by = $4, updated_at = now()
+		    offer_generated_at = now(), offer_generated_by = $4,
+		    joining_date = NULLIF($6,'')::date,
+		    target_onboarding_date = COALESCE(NULLIF($7,'')::date, NULLIF($6,'')::date),
+		    stage_due_at = COALESCE(NULLIF($7,''), NULLIF($6,''))::timestamptz,
+		    updated_at = now()
 		WHERE id = $1 AND workspace_id = client_workspace_id($5)`,
-		id, string(detailsJSON), key, p.UserID, p.OrgID)
+		id, string(detailsJSON), key, p.UserID, p.OrgID, req.JoiningDate, req.TargetOnboardingDate)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -128,12 +165,22 @@ func (h *Handler) GenerateOfferLetter(w http.ResponseWriter, r *http.Request) {
 	}
 	registrationURL := h.PublicBaseURL + "/register?token=" + inviteToken.String()
 
-	_, _ = h.DB.Exec(r.Context(), `
-		INSERT INTO notifications(org_id, user_id, kind, title, body, link)
-		VALUES ($1, $2, 'approval', $3, $4, '/referrals')`,
-		p.OrgID, rf.ReferrerID,
-		"Offer letter generated for "+rf.CandidateName,
-		fmt.Sprintf("The offer letter for your referral %s (%s) has been generated and sent to the candidate with a registration link.", rf.CandidateName, rf.JobTitle))
+	if rf.ReferrerID != nil {
+		_, _ = h.DB.Exec(r.Context(), `
+			INSERT INTO notifications(org_id, user_id, kind, title, body, link)
+			VALUES ($1, $2, 'approval', $3, $4, '/referrals')`,
+			p.OrgID, *rf.ReferrerID,
+			"Offer letter generated for "+rf.CandidateName,
+			fmt.Sprintf("The offer letter for your referral %s (%s) has been generated and sent to the candidate with a registration link.", rf.CandidateName, rf.JobTitle))
+	}
+	if rf.RecruiterID != nil && *rf.RecruiterID != p.UserID {
+		_, _ = h.DB.Exec(r.Context(), `
+			INSERT INTO notifications(org_id, user_id, kind, title, body, link)
+			VALUES ($1, $2, 'approval', $3, $4, '/onboarding?review=1')`,
+			p.OrgID, *rf.RecruiterID,
+			"Offer issued — track onboarding timeline: "+rf.CandidateName,
+			fmt.Sprintf("%s (%s) is scheduled to join on %s (Onboarding target: %s).", rf.CandidateName, rf.JobTitle, req.JoiningDate, req.TargetOnboardingDate))
+	}
 
 	download, _ := h.Blob.DownloadURL(r.Context(), key)
 
@@ -171,7 +218,7 @@ func (h *Handler) GetOfferLetter(w http.ResponseWriter, r *http.Request) {
 	}
 	id := services.IDFromPath(r, "id")
 	var fileKey string
-	var referrer uuid.UUID
+	var referrer *uuid.UUID
 	err := h.DB.QueryRow(r.Context(), `
 		SELECT COALESCE(offer_file_key,''), referrer_id FROM job_referrals
 		WHERE id = $1 AND workspace_id = client_workspace_id($2)`, id, p.OrgID).Scan(&fileKey, &referrer)
@@ -180,7 +227,7 @@ func (h *Handler) GetOfferLetter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hrRole := p.Role == services.RoleHRAdmin || p.Role == services.RoleSuperAdmin || p.Role == services.RoleMD
-	if !hrRole && referrer != p.UserID {
+	if !hrRole && (referrer == nil || *referrer != p.UserID) {
 		services.Error(w, r, services.Forbidden("only HR or the referrer can download the offer letter"))
 		return
 	}
@@ -202,7 +249,7 @@ func (h *Handler) ViewReferralResume(w http.ResponseWriter, r *http.Request) {
 	}
 	id := services.IDFromPath(r, "id")
 	var fileKey, fileName string
-	var referrer uuid.UUID
+	var referrer *uuid.UUID
 	err := h.DB.QueryRow(r.Context(), `
 		SELECT COALESCE(resume_file_key,''), COALESCE(resume_file_name,''), referrer_id
 		FROM job_referrals
@@ -212,7 +259,7 @@ func (h *Handler) ViewReferralResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hrRole := p.Role == services.RoleHRAdmin || p.Role == services.RoleSuperAdmin || p.Role == services.RoleMD || p.Role == services.RoleManager
-	if !hrRole && referrer != p.UserID {
+	if !hrRole && (referrer == nil || *referrer != p.UserID) {
 		services.Error(w, r, services.Forbidden("only HR or the referrer can view the resume"))
 		return
 	}

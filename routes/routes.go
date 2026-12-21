@@ -48,13 +48,19 @@ func New(h *handler.Handler, jwtm *services.Manager) http.Handler {
 	mux.Handle("POST /api/v1/users/invite", authed(RequirePermission(h.DB, "users.create")(http.HandlerFunc(h.Invite))))
 
 	// Customer-only lists are also used by assigned field staff on mobile.
-	// Internal/mixed organization lists retain the division-view permission.
+	// Internal/mixed organization lists retain the division-view permission;
+	// Create/Update enforce internal_divisions.* for kind=internal and allow
+	// sales/management roles for kind=customer & customer locations.
 	mux.Handle("GET /api/v1/organizations", authed(http.HandlerFunc(h.ListOrganizations)))
-	mux.Handle("POST /api/v1/organizations", authed(RequirePermission(h.DB, "internal_divisions.create")(http.HandlerFunc(h.CreateOrganization))))
-	mux.Handle("PATCH /api/v1/organizations/{id}", authed(RequirePermission(h.DB, "internal_divisions.edit")(http.HandlerFunc(h.UpdateOrganization))))
+	mux.Handle("POST /api/v1/organizations", authed(http.HandlerFunc(h.CreateOrganization)))
+	mux.Handle("PATCH /api/v1/organizations/{id}", authed(http.HandlerFunc(h.UpdateOrganization)))
 	mux.Handle("GET /api/v1/organizations/{id}/locations", authed(http.HandlerFunc(h.ListCustomerLocations)))
-	mux.Handle("POST /api/v1/organizations/{id}/locations", authed(RequirePermission(h.DB, "internal_divisions.create")(http.HandlerFunc(h.CreateCustomerLocation))))
-	mux.Handle("PATCH /api/v1/customer-locations/{id}", authed(RequirePermission(h.DB, "internal_divisions.edit")(http.HandlerFunc(h.UpdateCustomerLocation))))
+	mux.Handle("POST /api/v1/organizations/{id}/locations", authed(http.HandlerFunc(h.CreateCustomerLocation)))
+	mux.Handle("PATCH /api/v1/customer-locations/{id}", authed(http.HandlerFunc(h.UpdateCustomerLocation)))
+	mux.Handle("GET /api/v1/organizations/{id}/contacts", authed(http.HandlerFunc(h.ListCustomerContacts)))
+	mux.Handle("POST /api/v1/organizations/{id}/contacts", authed(http.HandlerFunc(h.CreateCustomerContact)))
+	mux.Handle("PATCH /api/v1/customer-contacts/{id}", authed(http.HandlerFunc(h.UpdateCustomerContact)))
+	mux.Handle("DELETE /api/v1/customer-contacts/{id}", authed(http.HandlerFunc(h.DeleteCustomerContact)))
 
 	mux.Handle("GET /api/v1/roles", authed(RequirePermission(h.DB, "roles.view")(http.HandlerFunc(h.ListRoles))))
 	mux.Handle("GET /api/v1/permissions", authed(RequirePermission(h.DB, "roles.view")(http.HandlerFunc(h.ListPermissions))))
@@ -82,6 +88,11 @@ func New(h *handler.Handler, jwtm *services.Manager) http.Handler {
 	mux.Handle("PUT /api/v1/admin/labels", authed(RequirePermission(h.DB, "labels.edit")(http.HandlerFunc(h.PutLabels))))
 	mux.Handle("GET /api/v1/number-series", authed(RequirePermission(h.DB, "settings.view")(http.HandlerFunc(h.ListNumberSeries))))
 	mux.Handle("PUT /api/v1/number-series/{document_type}", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.PutNumberSeries))))
+	mux.Handle("GET /api/v1/crm-config", authed(http.HandlerFunc(h.GetCRMConfig)))
+	mux.Handle("GET /api/v1/crm-picklists", authed(http.HandlerFunc(h.ListCRMPicklists)))
+	mux.Handle("POST /api/v1/crm-picklists", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.CreateCRMPicklist))))
+	mux.Handle("PATCH /api/v1/crm-picklists/{id}", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.UpdateCRMPicklist))))
+	mux.Handle("DELETE /api/v1/crm-picklists/{id}", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.DeleteCRMPicklist))))
 
 	// Employee self-onboarding: wizard config, document upload, submission and
 	// HR review. Config edit and review are admin-tier; the rest any user can do.
@@ -89,28 +100,31 @@ func New(h *handler.Handler, jwtm *services.Manager) http.Handler {
 	mux.Handle("GET /api/v1/onboarding/config", authed(http.HandlerFunc(h.GetOnboardingConfig)))
 	mux.Handle("PUT /api/v1/onboarding/config", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.PutOnboardingConfig))))
 	mux.Handle("GET /api/v1/onboarding/mine", authed(http.HandlerFunc(h.GetMyOnboarding)))
+	mux.Handle("PUT /api/v1/onboarding/draft", authed(http.HandlerFunc(h.SaveOnboardingDraft)))
 	mux.Handle("POST /api/v1/onboarding/documents/sign", authed(http.HandlerFunc(h.SignOnboardingDocument)))
 	mux.Handle("POST /api/v1/onboarding/documents/view", authed(http.HandlerFunc(h.ViewOnboardingDocument)))
 	mux.Handle("POST /api/v1/onboarding/submit", authed(http.HandlerFunc(h.SubmitOnboarding)))
 	mux.Handle("GET /api/v1/onboarding/review", authed(hrReview(http.HandlerFunc(h.ListOnboardingReview))))
+	mux.Handle("GET /api/v1/onboarding/timeline", authed(hrReview(http.HandlerFunc(h.ListOnboardingTimeline))))
 	mux.Handle("POST /api/v1/onboarding/review/{user_id}/decision", authed(hrReview(http.HandlerFunc(h.DecideOnboarding))))
 
-	// Recruitment: requisitions (manager → MD → HR publish) and referrals.
-	managerPlus := RequireRole(services.RoleManager, services.RoleLead)
+	// Recruitment: requisitions (manager/HR/MD → MD approve → HR Recruiter assign & publish) and candidate pipeline.
+	managerPlus := RequireRole(services.RoleHRAdmin, services.RoleMD, services.RoleManager, services.RoleLead)
+	mux.Handle("GET /api/v1/recruiters", authed(http.HandlerFunc(h.ListRecruiters)))
 	mux.Handle("POST /api/v1/requisitions", authed(managerPlus(http.HandlerFunc(h.CreateRequisition))))
 	mux.Handle("GET /api/v1/requisitions", authed(http.HandlerFunc(h.ListRequisitions)))
 	mux.Handle("POST /api/v1/requisitions/{id}/decision", authed(RequireRole(services.RoleMD)(http.HandlerFunc(h.DecideRequisition))))
-	mux.Handle("PATCH /api/v1/requisitions/{id}", authed(RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.UpdateRequisition))))
+	mux.Handle("PATCH /api/v1/requisitions/{id}", authed(hrReview(http.HandlerFunc(h.UpdateRequisition))))
 	mux.Handle("GET /api/v1/job-openings", authed(http.HandlerFunc(h.ListJobOpenings)))
 	mux.Handle("POST /api/v1/referrals/resume-sign", authed(http.HandlerFunc(h.SignReferralResume)))
 	mux.Handle("POST /api/v1/referrals", authed(http.HandlerFunc(h.CreateReferral)))
 	mux.Handle("GET /api/v1/referrals", authed(http.HandlerFunc(h.ListReferrals)))
-	mux.Handle("PATCH /api/v1/referrals/{id}/status", authed(RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.UpdateReferralStatus))))
+	mux.Handle("PATCH /api/v1/referrals/{id}/status", authed(hrReview(http.HandlerFunc(h.UpdateReferralStatus))))
 	mux.Handle("POST /api/v1/referrals/{id}/bonus-paid", authed(RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.MarkReferralBonusPaid))))
-	mux.Handle("POST /api/v1/referrals/{id}/offer-letter", authed(RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.GenerateOfferLetter))))
+	mux.Handle("POST /api/v1/referrals/{id}/offer-letter", authed(hrReview(http.HandlerFunc(h.GenerateOfferLetter))))
 	mux.Handle("GET /api/v1/referrals/{id}/offer-letter", authed(http.HandlerFunc(h.GetOfferLetter)))
 	mux.Handle("POST /api/v1/referrals/{id}/resume-view", authed(http.HandlerFunc(h.ViewReferralResume)))
-	mux.Handle("POST /api/v1/referrals/{id}/invite-link", authed(RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.ReferralInviteLink))))
+	mux.Handle("POST /api/v1/referrals/{id}/invite-link", authed(hrReview(http.HandlerFunc(h.ReferralInviteLink))))
 	mux.Handle("GET /api/v1/referral-policy", authed(http.HandlerFunc(h.GetReferralPolicy)))
 	mux.Handle("PUT /api/v1/referral-policy", authed(RequirePermission(h.DB, "settings.edit")(http.HandlerFunc(h.PutReferralPolicy))))
 

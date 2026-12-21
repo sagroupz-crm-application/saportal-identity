@@ -75,8 +75,13 @@ type roleRequest struct {
 }
 
 var scopeFeatureKeys = map[string]bool{
+	"sales_dashboard": true, "opportunities": true, "sales_targets": true, "service_orders": true,
 	"attendance": true, "visits": true, "timesheets": true,
 	"leaves": true, "expense_claims": true, "goals": true,
+}
+
+var validScopeValues = map[string]bool{
+	"": true, "self": true, "direct_reports": true, "team": true, "subtree": true, "all": true,
 }
 
 func validateDataScopes(scopes map[string]string) error {
@@ -84,8 +89,8 @@ func validateDataScopes(scopes map[string]string) error {
 		if !scopeFeatureKeys[feature] {
 			return services.BadRequest("unknown data scope feature: " + feature)
 		}
-		if scope != "self" && scope != "team" && scope != "all" && scope != "" {
-			return services.BadRequest("invalid scope " + scope + " for " + feature + " (use self, team or all)")
+		if !validScopeValues[scope] {
+			return services.BadRequest("invalid scope " + scope + " for " + feature + " (use self, direct_reports, subtree, team or all)")
 		}
 	}
 	return nil

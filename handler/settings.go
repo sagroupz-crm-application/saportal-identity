@@ -59,6 +59,67 @@ var defaultSettings = map[string]json.RawMessage{
 		{"above_pct": 5,  "approver_role": "lead",    "label": "Team lead"},
 		{"above_pct": 10, "approver_role": "manager", "label": "Manager"}
 	]`),
+	"service_installation_policy": json.RawMessage(`{
+		"require_foundation_before_dispatch": true,
+		"require_material_ready_before_dispatch": true,
+		"require_gps_checkin_before_start": true,
+		"require_site_photo_before_start": true,
+		"mom_reminder_interval_minutes": 60,
+		"default_work_start_time": "09:30",
+		"default_expected_finish_time": "17:30",
+		"required_completion_categories": ["customer_checklist", "final_photo", "ftp_photo", "modscan_photo"],
+		"require_wms_report": true,
+		"require_hard_and_soft_copy": true,
+		"request_types": [
+			{"key": "installation", "label": "New Site Installation & Commissioning", "enforce_gates": true},
+			{"key": "commissioning", "label": "Commissioning Only", "enforce_gates": true},
+			{"key": "service", "label": "Maintenance / Breakdown Service", "enforce_gates": false}
+		],
+		"followup_channels": [
+			{"key": "phone", "label": "Phone Call"},
+			{"key": "email", "label": "Email"},
+			{"key": "whatsapp", "label": "WhatsApp"},
+			{"key": "visit", "label": "Site Visit"},
+			{"key": "other", "label": "Other"}
+		],
+		"document_categories": [
+			{"key": "customer_checklist", "label": "Customer Pre-Installation Checklist"},
+			{"key": "site_photo", "label": "Pre-Start Site Photo"},
+			{"key": "progress_photo", "label": "Hourly MOM Work Progress Photo"},
+			{"key": "final_photo", "label": "Final Installation Photo"},
+			{"key": "ftp_photo", "label": "FTP Commissioning Photo"},
+			{"key": "modscan_photo", "label": "ModScan Commissioning Photo"},
+			{"key": "wms_report", "label": "WMS Commissioning Completion Report"},
+			{"key": "mom_report", "label": "Final MOM / Completion Report"},
+			{"key": "other", "label": "Supporting Document"}
+		]
+	}`),
+	"crm_sales_policy": json.RawMessage(`{
+		"require_qualified_before_conversion": false,
+		"require_loss_reason": true,
+		"auto_create_customer_on_conversion": true,
+		"enforce_price_deviation": true,
+		"allow_lead_date_edit": true,
+		"allow_enquiry_date_edit": true,
+		"csg_editable_roles": [],
+		"sales_editable_roles": []
+	}`),
+	"quotation_policy": json.RawMessage(`{
+		"allow_post_creation_edit": true,
+		"restrict_edit_to_permission": true,
+		"allow_creator_draft_edit": false,
+		"max_edits_per_quote": 0,
+		"locked_statuses": ["accepted"],
+		"sync_offer_fields_to_opportunity": true
+	}`),
+	"product_stock_policy": json.RawMessage(`{
+		"stock_deduction_mode": "structure_only",
+		"kit_dispatch_behavior": "deduct_mother",
+		"negative_stock_policy": "warn_only",
+		"default_import_segment": "Distribution",
+		"default_import_vertical": "Instrumentation",
+		"default_import_brand": "Trading"
+	}`),
 }
 
 // GetSettings returns the merged configuration for the caller's org.

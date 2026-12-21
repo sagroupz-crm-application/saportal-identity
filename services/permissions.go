@@ -21,6 +21,49 @@ func LegacyPermission(role Role, key string) bool {
 	if module == "audit_logs" {
 		return action == "view" && (role == RoleHRAdmin || role == RoleMD || role == RoleManager)
 	}
+	if module == "sales_dashboard" {
+		return action == "view" || action == "export"
+	}
+	if module == "service_orders" {
+		if action == "approve" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager
+		}
+		if action == "delete" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager || role == RoleLead
+		}
+		return action == "view" || action == "create" || action == "edit" || action == "export"
+	}
+	if module == "installation_plans" {
+		if action == "view" {
+			return true
+		}
+		return role == RoleHRAdmin || role == RoleMD || role == RoleManager || role == RoleLead
+	}
+	switch module {
+	case "quotations":
+		if action == "edit" || action == "delete" || action == "approve" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager
+		}
+		return action == "view" || action == "create" || action == "export"
+	case "customers", "products":
+		if action == "view" || action == "export" {
+			return true
+		}
+		return role == RoleHRAdmin || role == RoleMD || role == RoleManager || role == RoleLead
+	case "leads":
+		if action == "delete" || action == "approve" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager || role == RoleLead
+		}
+		return action == "view" || action == "create" || action == "edit" || action == "export"
+	case "opportunities", "orders":
+		if action == "delete" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager
+		}
+		if action == "approve" {
+			return role == RoleHRAdmin || role == RoleMD || role == RoleManager || role == RoleLead
+		}
+		return action == "view" || action == "create" || action == "edit" || action == "export"
+	}
 	if action == "view" {
 		return true
 	}

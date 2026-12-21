@@ -28,6 +28,9 @@ var defaultLabels = map[string]labelValue{
 	"employee":          {Singular: "Employee", Plural: "Employees"},
 	"claim":             {Singular: "Expense Claim", Plural: "Expense Claims"},
 	"beat_plan":         {Singular: "Beat Plan", Plural: "Beat Plans"},
+	"quotation":         {Singular: "Quote", Plural: "Quotes"},
+	"product":           {Singular: "Product", Plural: "Product Master"},
+	"order":             {Singular: "Order", Plural: "Orders"},
 }
 
 func labelKeys() []string {

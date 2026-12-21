@@ -16,7 +16,7 @@ import (
 )
 
 var fieldNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,40}$`)
-var validFieldEntities = map[string]bool{"opportunity": true, "user": true, "expense_claim": true, "visit": true, "customer": true, "product": true, "quotation": true, "order": true, "leave_request": true}
+var validFieldEntities = map[string]bool{"lead": true, "opportunity": true, "user": true, "expense_claim": true, "visit": true, "customer": true, "product": true, "quotation": true, "order": true, "leave_request": true}
 var validFieldTypes = map[string]bool{"text": true, "textarea": true, "number": true, "date": true, "time": true, "datetime": true, "select": true, "multiselect": true, "boolean": true, "url": true, "currency": true, "file": true, "lookup": true, "user": true, "formula": true}
 var validLookupEntities = map[string]bool{"user": true, "customer": true, "product": true}
 var validConditionOperators = map[string]bool{"equals": true, "not_equals": true, "in": true, "not_in": true, "contains": true, "empty": true, "not_empty": true, "gt": true, "gte": true, "lt": true, "lte": true}

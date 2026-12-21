@@ -212,9 +212,11 @@ type upsertUserRequest struct {
 	Password           string       `json:"password"`
 	MustChangePassword *bool        `json:"must_change_password"`
 	// Onboarding flags a new hire as provisional: they join as an employee,
-	// complete self-onboarding, and HR validation activates TargetRole.
-	Onboarding         *bool        `json:"onboarding"`
-	IsActive           *bool        `json:"is_active"`
+	// complete self-onboarding, and HR validation activates TargetRole / RoleID.
+	Onboarding              *bool        `json:"onboarding"`
+	OnboardingDueAt         *string      `json:"onboarding_due_at"`
+	OnboardingAssignedHRID  *uuid.UUID   `json:"onboarding_assigned_hr_id"`
+	IsActive                *bool        `json:"is_active"`
 	// CustomFields holds client-defined extension values (nil = untouched).
 	CustomFields *map[string]any `json:"custom_fields"`
 }
@@ -318,14 +320,33 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Provisional onboarding hire: joins as an employee; HR validation later
-	// promotes them to the selected role.
+	// promotes them to the selected role / custom role_id.
 	targetRole := ""
+	var targetRoleID *uuid.UUID
 	joinRole := role
+	activeRoleID := roleID
 	onboardingStatus := "none"
-	if req.Onboarding != nil && *req.Onboarding && role != services.RoleEmployee && role != services.RoleSuperAdmin {
+	onboardingDueAt := ""
+	var assignedHRID *uuid.UUID
+	if req.Onboarding != nil && *req.Onboarding && role != services.RoleSuperAdmin {
 		targetRole = string(role)
+		targetRoleID = roleID
 		joinRole = services.RoleEmployee
+		activeRoleID = nil
 		onboardingStatus = "pending"
+		onboardingDueAt = derefDate(req.OnboardingDueAt)
+		if onboardingDueAt == "" {
+			onboardingDueAt = derefDate(req.DateOfJoining)
+		}
+		if onboardingDueAt == "" {
+			onboardingDueAt = time.Now().AddDate(0, 0, 7).Format("2006-01-02")
+		}
+		if req.OnboardingAssignedHRID != nil {
+			assignedHRID = req.OnboardingAssignedHRID
+		} else {
+			uid := p.UserID
+			assignedHRID = &uid
+		}
 	}
 
 	var id uuid.UUID
@@ -344,12 +365,12 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		return q.QueryRow(r.Context(), `
 			INSERT INTO users (workspace_id, org_id, name, first_name, last_name, username, email, phone, mobile,
 			                   role, role_id, manager_id, employee_code, shift_key, vehicle, home_lat, home_lng, password_hash, custom_fields, must_change_password,
-			                   date_of_birth, date_of_joining, onboarding_status, onboarding_role)
+			                   date_of_birth, date_of_joining, onboarding_status, onboarding_role, onboarding_role_id, onboarding_due_at, onboarding_assigned_hr_id)
 			VALUES (client_workspace_id($1),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18,'{}'::jsonb),$19,
-			        NULLIF($20,'')::date, NULLIF($21,'')::date, $22, NULLIF($23,'')) RETURNING id`,
+			        NULLIF($20,'')::date, NULLIF($21,'')::date, $22, NULLIF($23,''), $24, NULLIF($25,'')::date, $26) RETURNING id`,
 			orgID, name, req.FirstName, req.LastName, req.Username, req.Email, req.Phone, req.Mobile,
-			joinRole, roleID, req.ManagerID, req.EmployeeCode, req.ShiftKey, req.Vehicle, req.HomeLat, req.HomeLng, string(hash), req.CustomFields, mustChange,
-			derefDate(req.DateOfBirth), derefDate(req.DateOfJoining), onboardingStatus, targetRole).Scan(&id)
+			joinRole, activeRoleID, req.ManagerID, req.EmployeeCode, req.ShiftKey, req.Vehicle, req.HomeLat, req.HomeLng, string(hash), req.CustomFields, mustChange,
+			derefDate(req.DateOfBirth), derefDate(req.DateOfJoining), onboardingStatus, targetRole, targetRoleID, onboardingDueAt, assignedHRID).Scan(&id)
 	})
 	if err != nil {
 		if msg := conflictOn(err); msg != "" {

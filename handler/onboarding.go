@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -220,18 +222,33 @@ type onboardingDocumentRow struct {
 }
 
 // GetMyOnboarding returns the caller's onboarding state: status, target role,
-// saved sections and uploaded documents.
+// timeline metadata (assigned HR recruiter, joining date, due date), saved sections and uploaded documents.
 func (h *Handler) GetMyOnboarding(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
-	var status, targetRole string
+	var status, targetRole, targetRoleName, joiningDate, dueAt, recruiterName, jobTitle, reviewComment, subStatus, updatedAt string
 	var submittedAt *string
 	var sections json.RawMessage
 	err := h.DB.QueryRow(r.Context(), `
-		SELECT u.onboarding_status, COALESCE(u.onboarding_role, ''),
-		       s.sections::text, s.submitted_at::text
+		SELECT u.onboarding_status,
+		       COALESCE(u.onboarding_role, ''),
+		       COALESCE(ro.name, ''),
+		       COALESCE(u.date_of_joining::text, fr.joining_date::text, ''),
+		       COALESCE(u.onboarding_due_at::text, fr.target_onboarding_date::text, u.date_of_joining::text, ''),
+		       COALESCE(rec.name, ''),
+		       COALESCE(rq.title, ''),
+		       COALESCE(s.review_comment, ''),
+		       COALESCE(s.status, 'none'),
+		       COALESCE(s.updated_at::text, ''),
+		       s.sections::text,
+		       s.submitted_at::text
 		FROM users u
 		LEFT JOIN onboarding_submissions s ON s.user_id = u.id
-		WHERE u.id = $1`, p.UserID).Scan(&status, &targetRole, &sections, &submittedAt)
+		LEFT JOIN roles ro ON ro.id = COALESCE(u.onboarding_role_id, u.role_id)
+		LEFT JOIN job_referrals fr ON fr.id = COALESCE(u.source_referral_id,
+			(SELECT jr.id FROM job_referrals jr WHERE jr.workspace_id = u.workspace_id AND lower(jr.candidate_email) = lower(u.email) ORDER BY jr.created_at DESC LIMIT 1))
+		LEFT JOIN job_requisitions rq ON rq.id = fr.requisition_id
+		LEFT JOIN users rec ON rec.id = COALESCE(u.onboarding_assigned_hr_id, fr.recruiter_id, rq.recruiter_id)
+		WHERE u.id = $1`, p.UserID).Scan(&status, &targetRole, &targetRoleName, &joiningDate, &dueAt, &recruiterName, &jobTitle, &reviewComment, &subStatus, &updatedAt, &sections, &submittedAt)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -253,7 +270,22 @@ func (h *Handler) GetMyOnboarding(w http.ResponseWriter, r *http.Request) {
 		}
 		docs = append(docs, d)
 	}
-	out := map[string]any{"status": status, "target_role": targetRole, "documents": docs}
+	daysRemaining, isOverdue := computeDueMetrics(dueAt, status == "validated")
+	out := map[string]any{
+		"status":            status,
+		"submission_status": subStatus,
+		"target_role":       targetRole,
+		"target_role_name":  targetRoleName,
+		"joining_date":      joiningDate,
+		"onboarding_due_at": dueAt,
+		"days_remaining":    daysRemaining,
+		"is_overdue":        isOverdue,
+		"recruiter_name":    recruiterName,
+		"job_title":         jobTitle,
+		"review_comment":    reviewComment,
+		"draft_saved_at":    updatedAt,
+		"documents":         docs,
+	}
 	if len(sections) > 0 && string(sections) != "null" {
 		out["sections"] = sections
 	}
@@ -261,6 +293,67 @@ func (h *Handler) GetMyOnboarding(w http.ResponseWriter, r *http.Request) {
 		out["submitted_at"] = *submittedAt
 	}
 	services.JSON(w, http.StatusOK, map[string]any{"data": out})
+}
+
+func computeDueMetrics(dueDateStr string, completed bool) (*int, bool) {
+	if completed || strings.TrimSpace(dueDateStr) == "" {
+		return nil, false
+	}
+	raw := strings.TrimSpace(dueDateStr)
+	if len(raw) > 10 {
+		raw = raw[:10]
+	}
+	due, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return nil, false
+	}
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	days := int(due.Sub(today).Hours() / 24)
+	return &days, days < 0
+}
+
+// SaveOnboardingDraft lets a joiner save wizard progress ('draft') before all
+// required documents or sections are finalized.
+func (h *Handler) SaveOnboardingDraft(w http.ResponseWriter, r *http.Request) {
+	p, _ := services.FromContext(r.Context())
+	var req struct {
+		Sections map[string]json.RawMessage `json:"sections"`
+	}
+	if err := services.Decode(r, &req); err != nil {
+		services.Error(w, r, err)
+		return
+	}
+	if req.Sections == nil {
+		req.Sections = map[string]json.RawMessage{}
+	}
+	var curStatus string
+	if err := h.DB.QueryRow(r.Context(), `SELECT onboarding_status FROM users WHERE id = $1`, p.UserID).Scan(&curStatus); err != nil {
+		services.Error(w, r, err)
+		return
+	}
+	if curStatus == "validated" {
+		services.Error(w, r, services.Conflict("onboarding is already validated"))
+		return
+	}
+	sectionsJSON, _ := json.Marshal(req.Sections)
+	_, err := h.DB.Exec(r.Context(), `
+		INSERT INTO onboarding_submissions (workspace_id, org_id, user_id, sections, status, submitted_at, updated_at)
+		VALUES (client_workspace_id($1), $1, $2, $3::jsonb, 'draft', NULL, now())
+		ON CONFLICT (user_id) DO UPDATE SET
+		  sections = EXCLUDED.sections,
+		  status = CASE WHEN onboarding_submissions.status = 'rejected' THEN 'rejected' ELSE 'draft' END,
+		  updated_at = now()
+		WHERE onboarding_submissions.status <> 'validated'`,
+		p.OrgID, p.UserID, string(sectionsJSON))
+	if err != nil {
+		services.Error(w, r, err)
+		return
+	}
+	if curStatus == "none" {
+		_, _ = h.DB.Exec(r.Context(), `UPDATE users SET onboarding_status = 'pending', updated_at = now() WHERE id = $1`, p.UserID)
+	}
+	services.JSON(w, http.StatusOK, map[string]any{"saved": true, "saved_at": time.Now().UTC().Format(time.RFC3339)})
 }
 
 // SignOnboardingDocument validates a document against the configured
@@ -418,7 +511,7 @@ func (h *Handler) SubmitOnboarding(w http.ResponseWriter, r *http.Request) {
 		ON CONFLICT (user_id) DO UPDATE SET
 		  sections = EXCLUDED.sections, status = 'submitted', review_comment = '',
 		  submitted_at = now(), updated_at = now()
-		WHERE onboarding_submissions.status IN ('submitted','rejected')`,
+		WHERE onboarding_submissions.status IN ('draft','submitted','rejected')`,
 		p.OrgID, p.UserID, string(sectionsJSON))
 	if err != nil {
 		services.Error(w, r, err)
@@ -444,16 +537,24 @@ func (h *Handler) SubmitOnboarding(w http.ResponseWriter, r *http.Request) {
 }
 
 type reviewRow struct {
-	UserID      string          `json:"user_id"`
-	Name        string          `json:"name"`
-	Email       string          `json:"email"`
-	EmployeeCode string         `json:"employee_code"`
-	TargetRole  string          `json:"target_role"`
-	Status      string          `json:"status"`
-	Sections    json.RawMessage `json:"sections"`
-	ReviewComment string        `json:"review_comment"`
-	SubmittedAt string          `json:"submitted_at"`
-	Documents   []onboardingDocumentRow `json:"documents"`
+	UserID          string                  `json:"user_id"`
+	Name            string                  `json:"name"`
+	Email           string                  `json:"email"`
+	EmployeeCode    string                  `json:"employee_code"`
+	TargetRole      string                  `json:"target_role"`
+	TargetRoleName  string                  `json:"target_role_name"`
+	JobTitle        string                  `json:"job_title"`
+	RecruiterID     *uuid.UUID              `json:"recruiter_id"`
+	RecruiterName   string                  `json:"recruiter_name"`
+	JoiningDate     string                  `json:"joining_date"`
+	OnboardingDueAt string                  `json:"onboarding_due_at"`
+	DaysRemaining   *int                    `json:"days_remaining"`
+	IsOverdue       bool                    `json:"is_overdue"`
+	Status          string                  `json:"status"`
+	Sections        json.RawMessage         `json:"sections"`
+	ReviewComment   string                  `json:"review_comment"`
+	SubmittedAt     string                  `json:"submitted_at"`
+	Documents       []onboardingDocumentRow `json:"documents"`
 }
 
 // ListOnboardingReview lists onboarding submissions for HR/admin review.
@@ -465,12 +566,25 @@ func (h *Handler) ListOnboardingReview(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := h.DB.Query(r.Context(), `
 		SELECT u.id, u.name, COALESCE(u.email::text,''), COALESCE(u.employee_code,''),
-		       COALESCE(u.onboarding_role, u.role::text, ''), s.status,
-		       s.sections::text, s.review_comment, s.submitted_at::text
+		       COALESCE(u.onboarding_role, u.role::text, ''), COALESCE(ro.name,''),
+		       COALESCE(rq.title,''),
+		       COALESCE(u.onboarding_assigned_hr_id, fr.recruiter_id, rq.recruiter_id),
+		       COALESCE(rec.name,''),
+		       COALESCE(u.date_of_joining::text, fr.joining_date::text, ''),
+		       COALESCE(u.onboarding_due_at::text, fr.target_onboarding_date::text, u.date_of_joining::text, ''),
+		       s.status,
+		       COALESCE(s.sections::text, '{}'),
+		       COALESCE(s.review_comment, ''),
+		       COALESCE(s.submitted_at::text, s.updated_at::text, '')
 		FROM users u
 		JOIN onboarding_submissions s ON s.user_id = u.id
-		WHERE u.workspace_id = client_workspace_id($1) AND s.status = $2
-		ORDER BY s.submitted_at`, p.OrgID, status)
+		LEFT JOIN roles ro ON ro.id = COALESCE(u.onboarding_role_id, u.role_id)
+		LEFT JOIN job_referrals fr ON fr.id = COALESCE(u.source_referral_id,
+			(SELECT jr.id FROM job_referrals jr WHERE jr.workspace_id = u.workspace_id AND lower(jr.candidate_email) = lower(u.email) ORDER BY jr.created_at DESC LIMIT 1))
+		LEFT JOIN job_requisitions rq ON rq.id = fr.requisition_id
+		LEFT JOIN users rec ON rec.id = COALESCE(u.onboarding_assigned_hr_id, fr.recruiter_id, rq.recruiter_id)
+		WHERE u.workspace_id = client_workspace_id($1) AND ($2 = 'all' OR s.status = $2)
+		ORDER BY COALESCE(u.onboarding_due_at, u.date_of_joining, CURRENT_DATE + 365) ASC, s.submitted_at DESC NULLS LAST`, p.OrgID, status)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -480,12 +594,15 @@ func (h *Handler) ListOnboardingReview(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var rr reviewRow
 		var sections, submittedAt string
-		if err := rows.Scan(&rr.UserID, &rr.Name, &rr.Email, &rr.EmployeeCode, &rr.TargetRole, &rr.Status, &sections, &rr.ReviewComment, &submittedAt); err != nil {
+		if err := rows.Scan(&rr.UserID, &rr.Name, &rr.Email, &rr.EmployeeCode, &rr.TargetRole, &rr.TargetRoleName,
+			&rr.JobTitle, &rr.RecruiterID, &rr.RecruiterName, &rr.JoiningDate, &rr.OnboardingDueAt,
+			&rr.Status, &sections, &rr.ReviewComment, &submittedAt); err != nil {
 			services.Error(w, r, err)
 			return
 		}
 		rr.Sections = json.RawMessage(sections)
 		rr.SubmittedAt = submittedAt
+		rr.DaysRemaining, rr.IsOverdue = computeDueMetrics(rr.OnboardingDueAt, rr.Status == "validated")
 		out = append(out, rr)
 	}
 	// Attach uploaded documents per user.
@@ -510,6 +627,192 @@ func (h *Handler) ListOnboardingReview(w http.ResponseWriter, r *http.Request) {
 		out[i].Documents = docs
 	}
 	services.JSON(w, http.StatusOK, map[string]any{"data": out})
+}
+
+type onboardingTimelineRow struct {
+	Key             string     `json:"key"`
+	UserID          *uuid.UUID `json:"user_id,omitempty"`
+	ReferralID      *uuid.UUID `json:"referral_id,omitempty"`
+	RequisitionID   *uuid.UUID `json:"requisition_id,omitempty"`
+	CandidateName   string     `json:"candidate_name"`
+	Email           string     `json:"email"`
+	EmployeeCode    string     `json:"employee_code"`
+	JobTitle        string     `json:"job_title"`
+	DivisionName    string     `json:"division_name"`
+	Source          string     `json:"source"`
+	Stage           string     `json:"stage"` // offer_pending | invited | pending | draft | submitted | rejected | validated
+	TargetRole      string     `json:"target_role"`
+	RecruiterID     *uuid.UUID `json:"recruiter_id,omitempty"`
+	RecruiterName   string     `json:"recruiter_name"`
+	JoiningDate     string     `json:"joining_date"`
+	OnboardingDueAt string     `json:"onboarding_due_at"`
+	DaysRemaining   *int       `json:"days_remaining"`
+	IsOverdue       bool       `json:"is_overdue"`
+	DocsUploaded    int        `json:"docs_uploaded"`
+	DocsRequired    int        `json:"docs_required"`
+	UpdatedAt       string     `json:"updated_at"`
+}
+
+// ListOnboardingTimeline gives HR Recruiters and leadership a complete, timeline-driven
+// tracker of every selected candidate from Offer -> Registration -> Draft -> Submitted -> Validated.
+func (h *Handler) ListOnboardingTimeline(w http.ResponseWriter, r *http.Request) {
+	p, _ := services.FromContext(r.Context())
+	recFilter := strings.TrimSpace(r.URL.Query().Get("recruiter_id"))
+	cfg := h.loadOnboardingConfig(r.Context(), p.OrgID)
+	reqDocs := 0
+	for _, d := range cfg.Documents {
+		if d.Required {
+			reqDocs++
+		}
+	}
+
+	items := []onboardingTimelineRow{}
+
+	// 1. Selected candidates from job_referrals who haven't registered an account yet.
+	crows, err := h.DB.Query(r.Context(), `
+		SELECT fr.id, fr.requisition_id, fr.candidate_name, fr.candidate_email,
+		       r.title, COALESCE(div.name,''), COALESCE(fr.source,'referral'),
+		       CASE WHEN fr.invite_token IS NULL THEN 'offer_pending' ELSE 'invited' END AS stage,
+		       COALESCE(ro.name, 'Employee'),
+		       COALESCE(fr.recruiter_id, r.recruiter_id), COALESCE(rec.name,''),
+		       COALESCE(fr.joining_date::text, fr.offer_details->>'joining_date', ''),
+		       COALESCE(fr.target_onboarding_date::text, fr.joining_date::text, r.target_hire_date::text, ''),
+		       fr.updated_at::text
+		FROM job_referrals fr
+		JOIN job_requisitions r ON r.id = fr.requisition_id
+		LEFT JOIN organizations div ON div.id = r.division_id
+		LEFT JOIN roles ro ON ro.id = r.target_role_id
+		LEFT JOIN users rec ON rec.id = COALESCE(fr.recruiter_id, r.recruiter_id)
+		WHERE fr.workspace_id = client_workspace_id($1)
+		  AND fr.status = 'selected'
+		  AND fr.invited_user_id IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM users u
+		      WHERE u.workspace_id = fr.workspace_id AND lower(u.email) = lower(fr.candidate_email)
+		  )`, p.OrgID)
+	if err != nil {
+		services.Error(w, r, err)
+		return
+	}
+	for crows.Next() {
+		var row onboardingTimelineRow
+		var refID, reqID uuid.UUID
+		if err := crows.Scan(&refID, &reqID, &row.CandidateName, &row.Email, &row.JobTitle, &row.DivisionName,
+			&row.Source, &row.Stage, &row.TargetRole, &row.RecruiterID, &row.RecruiterName,
+			&row.JoiningDate, &row.OnboardingDueAt, &row.UpdatedAt); err != nil {
+			crows.Close()
+			services.Error(w, r, err)
+			return
+		}
+		if recFilter != "" && (row.RecruiterID == nil || row.RecruiterID.String() != recFilter) {
+			continue
+		}
+		row.Key = "ref-" + refID.String()
+		row.ReferralID = &refID
+		row.RequisitionID = &reqID
+		row.DocsRequired = reqDocs
+		row.DaysRemaining, row.IsOverdue = computeDueMetrics(row.OnboardingDueAt, false)
+		items = append(items, row)
+	}
+	crows.Close()
+
+	// 2. Registered provisional / onboarded users in the onboarding pipeline.
+	urows, err := h.DB.Query(r.Context(), `
+		SELECT u.id, fr.id, fr.requisition_id, u.name, COALESCE(u.email::text,''), COALESCE(u.employee_code,''),
+		       COALESCE(rq.title, 'Direct Hire'), COALESCE(div.name,''), COALESCE(fr.source, 'direct'),
+		       CASE
+		         WHEN u.onboarding_status = 'validated' THEN 'validated'
+		         WHEN u.onboarding_status = 'submitted' OR s.status = 'submitted' THEN 'submitted'
+		         WHEN u.onboarding_status = 'rejected' OR s.status = 'rejected' THEN 'rejected'
+		         WHEN s.status = 'draft' THEN 'draft'
+		         ELSE 'pending'
+		       END AS stage,
+		       COALESCE(ro.name, NULLIF(u.onboarding_role,''), u.role::text, 'employee'),
+		       COALESCE(u.onboarding_assigned_hr_id, fr.recruiter_id, rq.recruiter_id),
+		       COALESCE(rec.name,''),
+		       COALESCE(u.date_of_joining::text, fr.joining_date::text, ''),
+		       COALESCE(u.onboarding_due_at::text, fr.target_onboarding_date::text, u.date_of_joining::text, ''),
+		       (SELECT count(*) FROM onboarding_documents od WHERE od.user_id = u.id),
+		       COALESCE(s.updated_at::text, u.updated_at::text)
+		FROM users u
+		LEFT JOIN onboarding_submissions s ON s.user_id = u.id
+		LEFT JOIN organizations div ON div.id = u.org_id
+		LEFT JOIN roles ro ON ro.id = COALESCE(u.onboarding_role_id, u.role_id)
+		LEFT JOIN job_referrals fr ON fr.id = COALESCE(u.source_referral_id,
+			(SELECT jr.id FROM job_referrals jr WHERE jr.workspace_id = u.workspace_id AND lower(jr.candidate_email) = lower(u.email) ORDER BY jr.created_at DESC LIMIT 1))
+		LEFT JOIN job_requisitions rq ON rq.id = fr.requisition_id
+		LEFT JOIN users rec ON rec.id = COALESCE(u.onboarding_assigned_hr_id, fr.recruiter_id, rq.recruiter_id)
+		WHERE u.workspace_id = client_workspace_id($1)
+		  AND (u.onboarding_status IN ('pending','submitted','rejected','validated') OR s.user_id IS NOT NULL)`, p.OrgID)
+	if err != nil {
+		services.Error(w, r, err)
+		return
+	}
+	for urows.Next() {
+		var row onboardingTimelineRow
+		var uid uuid.UUID
+		if err := urows.Scan(&uid, &row.ReferralID, &row.RequisitionID, &row.CandidateName, &row.Email, &row.EmployeeCode,
+			&row.JobTitle, &row.DivisionName, &row.Source, &row.Stage, &row.TargetRole,
+			&row.RecruiterID, &row.RecruiterName, &row.JoiningDate, &row.OnboardingDueAt,
+			&row.DocsUploaded, &row.UpdatedAt); err != nil {
+			urows.Close()
+			services.Error(w, r, err)
+			return
+		}
+		if recFilter != "" && (row.RecruiterID == nil || row.RecruiterID.String() != recFilter) {
+			continue
+		}
+		row.Key = "usr-" + uid.String()
+		row.UserID = &uid
+		row.DocsRequired = reqDocs
+		row.DaysRemaining, row.IsOverdue = computeDueMetrics(row.OnboardingDueAt, row.Stage == "validated")
+		items = append(items, row)
+	}
+	urows.Close()
+
+	// Sort: overdue active first, then active by days_remaining ascending, then validated last.
+	sort.SliceStable(items, func(i, j int) bool {
+		vi := items[i].Stage == "validated"
+		vj := items[j].Stage == "validated"
+		if vi != vj {
+			return !vi
+		}
+		if items[i].IsOverdue != items[j].IsOverdue {
+			return items[i].IsOverdue
+		}
+		if items[i].DaysRemaining != nil && items[j].DaysRemaining != nil && *items[i].DaysRemaining != *items[j].DaysRemaining {
+			return *items[i].DaysRemaining < *items[j].DaysRemaining
+		}
+		if (items[i].DaysRemaining != nil) != (items[j].DaysRemaining != nil) {
+			return items[i].DaysRemaining != nil
+		}
+		return items[i].CandidateName < items[j].CandidateName
+	})
+
+	summary := map[string]int{
+		"total":       len(items),
+		"invited":     0,
+		"in_progress": 0,
+		"submitted":   0,
+		"overdue":     0,
+		"validated":   0,
+	}
+	for _, it := range items {
+		if it.IsOverdue {
+			summary["overdue"]++
+		}
+		switch it.Stage {
+		case "offer_pending", "invited":
+			summary["invited"]++
+		case "pending", "draft", "rejected":
+			summary["in_progress"]++
+		case "submitted":
+			summary["submitted"]++
+		case "validated":
+			summary["validated"]++
+		}
+	}
+	services.JSON(w, http.StatusOK, map[string]any{"data": items, "summary": summary})
 }
 
 // DecideOnboarding validates or rejects a submission. Validating activates
@@ -550,33 +853,51 @@ func (h *Handler) DecideOnboarding(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Action == "validate" {
-		// Activate the target role: provisional employees become their real role.
+		// Activate the target role and custom role_id: provisional employees become their real role.
 		_, err = h.DB.Exec(r.Context(), `
 			UPDATE users SET onboarding_status = 'validated',
 			  role = COALESCE(onboarding_role::user_role, role),
-			  onboarding_role = NULL, updated_at = now()
+			  role_id = COALESCE(onboarding_role_id, role_id),
+			  onboarding_role = NULL,
+			  onboarding_role_id = NULL,
+			  updated_at = now()
 			WHERE id = $1`, uid)
 		if err == nil {
-			// Recruitment link: a referral matching this new joiner's email is
-			// onboarded now, so the bonus becomes due to the referrer.
-			var refID *uuid.UUID
+			// Recruitment link: mark linked candidate/referral onboarded, make referral bonus due
+			// (for employee referrals), and auto-fill the requisition when headcount is reached.
+			var refID, reqID *uuid.UUID
 			var referrerID *uuid.UUID
-			var candidate string
+			var candidate, bonusStatus string
 			var bonus float64
 			if err := h.DB.QueryRow(r.Context(), `
 				UPDATE job_referrals SET status = 'onboarded',
-				  bonus_status = CASE WHEN bonus_status = 'paid' THEN 'paid' ELSE 'due' END,
+				  bonus_status = CASE
+				    WHEN bonus_status = 'paid' THEN 'paid'
+				    WHEN COALESCE(source, 'referral') = 'referral' AND referral_bonus > 0 THEN 'due'
+				    ELSE 'none'
+				  END,
+				  invited_user_id = COALESCE(invited_user_id, $2),
 				  decided_by = $3, decided_at = now(), updated_at = now()
 				WHERE workspace_id = client_workspace_id($1)
-				  AND lower(candidate_email) = lower((SELECT email FROM users WHERE id = $2))
+				  AND (id = (SELECT source_referral_id FROM users WHERE id = $2)
+				       OR invited_user_id = $2
+				       OR lower(candidate_email) = lower((SELECT email FROM users WHERE id = $2)))
 				  AND status NOT IN ('onboarded','rejected')
-				RETURNING id, referrer_id, candidate_name, referral_bonus`, p.OrgID, uid, p.UserID).
-				Scan(&refID, &referrerID, &candidate, &bonus); err == nil && refID != nil && referrerID != nil {
-				_, _ = h.DB.Exec(r.Context(), `
-					INSERT INTO notifications(org_id, user_id, kind, title, body, link)
-					VALUES ($1, $2, 'approval', 'Referral onboarded — bonus due!',
-					        $3 || ' completed onboarding through your referral. Your referral bonus of ' || $4 || ' is now due for payout.', '/referrals')`,
-					p.OrgID, *referrerID, candidate, fmt.Sprintf("%.0f", bonus))
+				RETURNING id, requisition_id, referrer_id, candidate_name, referral_bonus, bonus_status`, p.OrgID, uid, p.UserID).
+				Scan(&refID, &reqID, &referrerID, &candidate, &bonus, &bonusStatus); err == nil {
+				if reqID != nil {
+					_, _ = h.DB.Exec(r.Context(), `
+						UPDATE job_requisitions r SET status = 'filled', updated_at = now()
+						WHERE r.id = $1 AND r.status = 'open'
+						  AND (SELECT count(*) FROM job_referrals jr WHERE jr.requisition_id = r.id AND jr.status = 'onboarded') >= r.positions`, *reqID)
+				}
+				if refID != nil && referrerID != nil && bonusStatus == "due" {
+					_, _ = h.DB.Exec(r.Context(), `
+						INSERT INTO notifications(org_id, user_id, kind, title, body, link)
+						VALUES ($1, $2, 'approval', 'Referral onboarded — bonus due!',
+						        $3 || ' completed onboarding through your referral. Your referral bonus of ' || $4 || ' is now due for payout.', '/referrals')`,
+						p.OrgID, *referrerID, candidate, fmt.Sprintf("%.0f", bonus))
+				}
 			}
 		}
 	} else {
