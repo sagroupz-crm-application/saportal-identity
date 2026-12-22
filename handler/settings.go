@@ -129,8 +129,13 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	for k, v := range defaultSettings {
 		out[k] = v
 	}
-	rows, err := h.DB.Query(r.Context(),
-		`SELECT key, value::text FROM org_settings WHERE org_id = $1`, p.OrgID)
+	rows, err := h.DB.Query(r.Context(), `
+		SELECT os.key, os.value::text
+		FROM org_settings os
+		JOIN organizations o ON o.id = os.org_id
+		WHERE o.workspace_id = client_workspace_id($1)
+		  AND (os.org_id = $1 OR o.is_workspace_root)
+		ORDER BY (os.org_id = $1) ASC`, p.OrgID)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -185,14 +190,27 @@ func (h *Handler) PutSettings(w http.ResponseWriter, r *http.Request) {
 			req[k] = normalized
 		}
 	}
+	targetOrgID := p.OrgID
+	_ = h.DB.QueryRow(r.Context(), `
+		SELECT id FROM organizations
+		WHERE workspace_id = client_workspace_id($1) AND is_workspace_root
+		LIMIT 1`, p.OrgID).Scan(&targetOrgID)
+
 	for k, v := range req {
 		if _, err := h.DB.Exec(r.Context(), `
 			INSERT INTO org_settings (org_id, key, value, updated_by) VALUES ($1,$2,$3,$4)
 			ON CONFLICT (org_id, key) DO UPDATE SET value = $3, updated_at = now(), updated_by = $4`,
-			p.OrgID, k, string(v), p.UserID); err != nil {
+			targetOrgID, k, string(v), p.UserID); err != nil {
 			services.Error(w, r, err)
 			return
 		}
+		_, _ = h.DB.Exec(r.Context(), `
+			DELETE FROM org_settings os
+			USING organizations o
+			WHERE os.org_id = o.id
+			  AND o.workspace_id = client_workspace_id($1)
+			  AND os.org_id <> $1
+			  AND os.key = $2`, targetOrgID, k)
 	}
 	services.JSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }

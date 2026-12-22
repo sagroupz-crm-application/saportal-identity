@@ -41,6 +41,9 @@ var crmPicklistCategories = []PicklistCategoryMeta{
 	{Key: "location_type", Label: "Customer Location Types", Description: "Address & site categories on Customer Master (Main Office, Branch, Site, Billing, Shipping)."},
 	{Key: "quotation_status", Label: "Quotation Statuses", Description: "Lifecycle statuses for Quotations / Offers."},
 	{Key: "payment_terms", Label: "Customer Payment Terms", Description: "Zoho Books-style commercial payment terms on Customers."},
+	{Key: "order_expected", Label: "Order Expected Confidence", Description: "Sales confidence options on Enquiries (e.g. Yes, 50-50, No)."},
+	{Key: "sales_order_status", Label: "Sales Order Statuses", Description: "Fulfillment lifecycle statuses for Sales Orders (draft, confirmed, dispatched, completed, cancelled)."},
+	{Key: "payment_method", Label: "Order Payment Methods", Description: "Collection modes on Sales Orders (cash, bank_transfer, upi, card, cheque, other)."},
 }
 
 type PicklistItemDTO struct {
@@ -281,7 +284,7 @@ func (h *Handler) GetCRMConfig(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN roles ro ON ro.id = u.role_id
 		WHERE u.id = $1`, p.UserID).Scan(&roleID, &roleName, &baseRole, &oppScope)
 
-	modules := []string{"leads", "opportunities", "quotations", "customers", "products", "orders", "settings"}
+	modules := []string{"leads", "opportunities", "quotations", "customers", "products", "orders", "settings", "stages"}
 	actions := []string{"view", "create", "edit", "delete", "approve", "export"}
 	perms := map[string]bool{}
 	for _, m := range modules {
@@ -292,6 +295,7 @@ func (h *Handler) GetCRMConfig(w http.ResponseWriter, r *http.Request) {
 			perms[key] = ok
 		}
 	}
+	perms["quotations.change_status"] = perms["quotations.create"] || perms["quotations.edit"] || perms["quotations.approve"]
 
 	policies := map[string]json.RawMessage{
 		"crm_sales_policy":     defaultSettings["crm_sales_policy"],
@@ -302,8 +306,13 @@ func (h *Handler) GetCRMConfig(w http.ResponseWriter, r *http.Request) {
 		"opportunity_defaults": defaultSettings["opportunity_defaults"],
 	}
 	sRows, err := h.DB.Query(r.Context(), `
-		SELECT key, value::text FROM org_settings
-		WHERE org_id = $1 AND key IN ('crm_sales_policy','quotation_policy','product_stock_policy','approval_matrix','discount_tiers','opportunity_defaults')`,
+		SELECT os.key, os.value::text
+		FROM org_settings os
+		JOIN organizations o ON o.id = os.org_id
+		WHERE o.workspace_id = client_workspace_id($1)
+		  AND (os.org_id = $1 OR o.is_workspace_root)
+		  AND os.key IN ('crm_sales_policy','quotation_policy','product_stock_policy','approval_matrix','discount_tiers','opportunity_defaults')
+		ORDER BY (os.org_id = $1) ASC`,
 		p.OrgID)
 	if err == nil {
 		for sRows.Next() {
